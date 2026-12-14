@@ -2,6 +2,7 @@ package org.bouncycastle.pkix.jcajce;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
+import java.io.InputStream;
 import java.math.BigInteger;
 import java.net.HttpURLConnection;
 import java.net.InetAddress;
@@ -76,6 +77,7 @@ import org.bouncycastle.pkix.util.filter.UntrustedInput;
 import org.bouncycastle.pkix.util.filter.UntrustedUrlInput;
 import org.bouncycastle.util.Integers;
 import org.bouncycastle.util.Objects;
+import org.bouncycastle.util.Properties;
 
 /**
  * PKIXCertPathReviewer<br>
@@ -89,6 +91,13 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
     private static final String AUTH_INFO_ACCESS = Extension.authorityInfoAccess.getId();
     
     private static final String RESOURCE_NAME = "org.bouncycastle.pkix.CertPathReviewerMessages";
+
+    // connect and read timeout, in milliseconds, for a CRL distribution point fetch - as CrlCache
+    private static final int CRL_FETCH_TIMEOUT = 15000;
+
+    // opt-in for fetching CRLs from CRL distribution points, as honoured by the BC CertPathValidator
+    // and X509RevocationChecker (Properties.X509_ENABLE_CRLDP in later releases)
+    private static final String X509_ENABLE_CRLDP = "org.bouncycastle.x509.enableCRLDP";
     
     private static final int NAME_CHECK_MAX = (1 << 10);
 
@@ -112,6 +121,9 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
     protected List[] notifications;
     protected List[] errors;
     protected TrustAnchor trustAnchor;
+
+    // true while the certificate being checked chains, by verified signatures, to a trust anchor
+    private boolean issuerChainVerified;
     protected PublicKey subjectPublicKey;
     protected PolicyNode policyTree;
     
@@ -819,6 +831,7 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
 
         X509Certificate cert = null;
         int i;
+        boolean chainVerified = (workingPublicKey != null);
 
         for (int index = certs.size() - 1; index >= 0; index--)
         {
@@ -844,6 +857,7 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
                 }
                 catch (GeneralSecurityException ex)
                 {
+                    chainVerified = false;
                     ErrorBundle msg = createErrorBundle("CertPathReviewer.signatureNotVerified",
                             new Object[] {ex.getMessage(),ex,ex.getClass().getName()}); 
                     addError(msg,index);
@@ -851,6 +865,7 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
             }
             else if (isSelfIssued(cert))
             {
+                chainVerified = false;
                 try
                 {
                     CertPathValidatorUtilities.verifyX509Certificate(cert, cert.getPublicKey(),
@@ -867,6 +882,7 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
             }
             else
             {
+                chainVerified = false;
                 ErrorBundle msg = createErrorBundle("CertPathReviewer.NoIssuerPublicKey");
                 // if there is an authority key extension add the serial and issuer of the missing certificate
                 byte[] akiExtValue = cert.getExtensionValue(Extension.authorityKeyIdentifier.getId());
@@ -968,6 +984,7 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
                 
                 // TODO also support Netscapes revocation-url and/or OCSP instead of CRLs for revocation checking
                 // check CRLs
+                issuerChainVerified = chainVerified && noErrorsAbove(index);
                 try 
                 {
                     checkRevocation(pkixParams, cert, validDate, sign, workingPublicKey, crlDistPointUrls, ocspUrls, index);
@@ -1056,6 +1073,7 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
             }
             catch (CertPathValidatorException ex)
             {
+                chainVerified = false;
                 ErrorBundle msg = createErrorBundle("CertPathReviewer.pubKeyError");
                 addError(msg,index);
                 workingAlgId = null;
@@ -1067,6 +1085,32 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
 
         trustAnchor = trust;
         subjectPublicKey = workingPublicKey;
+    }
+
+    /**
+     * True when no error has been recorded against the trust anchor or against any certificate
+     * above the one at index, so that a CRL distribution point fetch for it stands on an issuer
+     * chain that passed every check made so far - the CA, key usage, issuer name, validity and
+     * revocation checks as well as the signatures the chainVerified flag in checkSignatures
+     * tracks. An end entity certificate from a trusted CA, or a revoked or expired intermediate,
+     * otherwise serves as the issuer of a certificate whose distribution points are fetched.
+     */
+    private boolean noErrorsAbove(int index)
+    {
+        if (!errors[0].isEmpty())
+        {
+            return false;
+        }
+
+        for (int i = index + 2; i < errors.length; i++)
+        {
+            if (!errors[i].isEmpty())
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     private void checkPolicy()
@@ -2077,10 +2121,30 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
         }
 
         // if no valid crl was found in the CertStores try to get one from a
-        // crl distribution point
-        if (!validCrlFound)
+        // crl distribution point - only when CRLDP fetching is enabled and the issuer chain verified
+        boolean fetchOnline = false;
+        if (!validCrlFound && !crlDistPointUrls.isEmpty())
+        {
+            if (!Properties.isOverrideSet(X509_ENABLE_CRLDP))
+            {
+                ErrorBundle msg = createErrorBundle("CertPathReviewer.crlDistPtFetchDisabled");
+                addNotification(msg, index);
+            }
+            else if (!issuerChainVerified)
+            {
+                ErrorBundle msg = createErrorBundle("CertPathReviewer.crlDistPtFetchUntrusted");
+                addNotification(msg, index);
+            }
+            else
+            {
+                fetchOnline = true;
+            }
+        }
+
+        if (fetchOnline)
         {
             X500Principal certIssuer = cert.getIssuerX500Principal();
+            DistributionPoint[] distPoints = getDistributionPoints(cert);
 
             X509CRL onlineCRL = null;
             Iterator urlIt = crlDistPointUrls.iterator();
@@ -2100,6 +2164,15 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
                             ErrorBundle msg = createErrorBundle( "CertPathReviewer.onlineCRLWrongCA",
                                 new Object[]{ new UntrustedInput(crlIssuer.getName()), new UntrustedInput(certIssuer.getName()),
                                     new UntrustedUrlInput(location) });
+                            addNotification(msg,index);
+                            continue;
+                        }
+
+                        // the same RFC 5280 sec. 6.3.3 scope rules as the local store path: a CRL from the right issuer that does not cover this certificate's distribution point, or only some of the reasons, says nothing about it.
+                        if (!isScopedToCertificate(onlineCRL, distPoints, cert))
+                        {
+                            ErrorBundle msg = createErrorBundle( "CertPathReviewer.onlineCRLOutOfScope",
+                                new Object[]{ new UntrustedUrlInput(location) });
                             addNotification(msg,index);
                             continue;
                         }
@@ -2355,6 +2428,53 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
         }
     }
     
+    private static DistributionPoint[] getDistributionPoints(X509Certificate cert)
+    {
+        try
+        {
+            ASN1Primitive crl_dp = getExtensionValue(cert, CRL_DIST_POINTS);
+            if (crl_dp != null)
+            {
+                return CRLDistPoint.getInstance(crl_dp).getDistributionPoints();
+            }
+        }
+        catch (Exception e)
+        {
+            // fall through - no usable distribution points
+        }
+        return new DistributionPoint[0];
+    }
+
+    /**
+     * RFC 5280 sec. 6.3.3 (b) and (d): a CRL speaks for the certificate only if it is in scope for
+     * one of the certificate's distribution points and covers all reasons for it.
+     */
+    private static boolean isScopedToCertificate(X509CRL crl, DistributionPoint[] distPoints, X509Certificate cert)
+    {
+        for (int i = 0; i < distPoints.length; i++)
+        {
+            if (isScopedToDistributionPoint(crl, distPoints[i], cert))
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isScopedToDistributionPoint(X509CRL crl, DistributionPoint dp, X509Certificate cert)
+    {
+        try
+        {
+            RFC3280CertPathUtilities.processCRLB1(dp, cert, crl);
+            RFC3280CertPathUtilities.processCRLB2(dp, cert, crl);
+            return RFC3280CertPathUtilities.processCRLD(crl, dp).isAllReasons();
+        }
+        catch (AnnotatedException e)
+        {
+            return false;
+        }
+    }
+
     protected Vector getCRLDistUrls(CRLDistPoint crlDistPoints)
     {
         Vector urls = new Vector();
@@ -2364,8 +2484,9 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
             DistributionPoint[] distPoints = crlDistPoints.getDistributionPoints();
             for (int i = 0; i < distPoints.length; i++)
             {
+                // RFC 5280 sec. 4.2.1.13 allows a distribution point carrying only cRLIssuer
                 DistributionPointName dp_name = distPoints[i].getDistributionPoint();
-                if (dp_name.getType() == DistributionPointName.FULL_NAME)
+                if (dp_name != null && dp_name.getType() == DistributionPointName.FULL_NAME)
                 {
                     GeneralName[] generalNames = GeneralNames.getInstance(dp_name.getName()).getNames();
                     for (int j = 0; j < generalNames.length; j++)
@@ -2417,17 +2538,33 @@ public class PKIXCertPathReviewer extends CertPathValidatorUtilities
             {
                 HttpURLConnection conn = (HttpURLConnection) url.openConnection();
                 conn.setUseCaches(false);
-                //conn.setConnectTimeout(2000);
+                conn.setConnectTimeout(CRL_FETCH_TIMEOUT);
+                conn.setReadTimeout(CRL_FETCH_TIMEOUT);
                 conn.setDoInput(true);
                 conn.connect();
-                if (conn.getResponseCode() == HttpURLConnection.HTTP_OK)
+
+                try
                 {
+                    if (conn.getResponseCode() != HttpURLConnection.HTTP_OK)
+                    {
+                        throw new Exception(conn.getResponseMessage());
+                    }
+
                     CertificateFactory cf = CertificateFactory.getInstance("X.509","BC");
-                    result = (X509CRL) cf.generateCRL(conn.getInputStream());
+                    InputStream crlIn = conn.getInputStream();
+                    try
+                    {
+                        result = (X509CRL) cf.generateCRL(crlIn);
+                    }
+                    finally
+                    {
+                        crlIn.close();
+                    }
                 }
-                else
+                finally
                 {
-                    throw new Exception(conn.getResponseMessage());
+                    // the socket is held until the connection is disconnected, whichever way the fetch ended
+                    conn.disconnect();
                 }
             }
         }
