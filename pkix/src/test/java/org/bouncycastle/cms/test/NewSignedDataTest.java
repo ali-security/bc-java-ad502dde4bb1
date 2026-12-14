@@ -15,6 +15,7 @@ import java.security.cert.X509CRL;
 import java.security.cert.X509Certificate;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -42,13 +43,16 @@ import org.bouncycastle.asn1.BERTags;
 import org.bouncycastle.asn1.DERNull;
 import org.bouncycastle.asn1.DEROctetString;
 import org.bouncycastle.asn1.DERSet;
+import org.bouncycastle.asn1.ASN1Set;
 import org.bouncycastle.asn1.DLSequence;
 import org.bouncycastle.asn1.cms.Attribute;
 import org.bouncycastle.asn1.cms.AttributeTable;
 import org.bouncycastle.asn1.cms.CMSAttributes;
 import org.bouncycastle.asn1.cms.CMSObjectIdentifiers;
 import org.bouncycastle.asn1.cms.ContentInfo;
+import org.bouncycastle.asn1.cms.IssuerAndSerialNumber;
 import org.bouncycastle.asn1.cms.SignedData;
+import org.bouncycastle.asn1.cms.SignerIdentifier;
 import org.bouncycastle.asn1.cms.SignerInfo;
 import org.bouncycastle.asn1.edec.EdECObjectIdentifiers;
 import org.bouncycastle.asn1.ess.ESSCertIDv2;
@@ -798,6 +802,64 @@ public class NewSignedDataTest
         init();
 
         junit.textui.TestRunner.run(NewSignedDataTest.class);
+    }
+
+    private static SignerInfo unverifiedSignerInfo(X500Name issuer, BigInteger serial)
+    {
+        // the signature value is junk: the stores are built before anything is verified
+        return new SignerInfo(new SignerIdentifier(new IssuerAndSerialNumber(issuer, serial)),
+            new AlgorithmIdentifier(NISTObjectIdentifiers.id_sha256), (ASN1Set)null,
+            new AlgorithmIdentifier(PKCSObjectIdentifiers.rsaEncryption), new DEROctetString(new byte[64]), (ASN1Set)null);
+    }
+
+    private static byte[] unverifiedSignedData(ASN1Set certs, ASN1Set signerInfos)
+        throws IOException
+    {
+        SignedData sd = new SignedData(new DERSet(new AlgorithmIdentifier(NISTObjectIdentifiers.id_sha256)),
+            new ContentInfo(CMSObjectIdentifiers.data, new DEROctetString(new byte[]{ 'h', 'i' })), certs, null, signerInfos);
+        return new ContentInfo(CMSObjectIdentifiers.signedData, sd).getEncoded(ASN1Encoding.DER);
+    }
+
+    public void testReorderedIssuerNamesStayLinear()
+        throws Exception
+    {
+        int n = 20000;
+        X500Name plain = CMSTestUtil.makeLargeName(n, false);
+        X500Name reordered = CMSTestUtil.makeLargeName(n, true);
+
+        // two signers whose issuers are the same name differently encoded: equal ids, one hash bucket
+        byte[] msg = unverifiedSignedData(null, new DERSet(new ASN1Encodable[]{
+            unverifiedSignerInfo(plain, BigInteger.ONE), unverifiedSignerInfo(reordered, BigInteger.ONE) }));
+        CMSSignedData parsed = new CMSSignedData(msg);
+
+        long start = System.currentTimeMillis();
+        SignerInformationStore signers = parsed.getSignerInfos();
+        long elapsed = System.currentTimeMillis() - start;
+
+        assertEquals(2, signers.size());
+        assertTrue("getSignerInfos took " + elapsed + "ms", elapsed < 3000L);
+    }
+
+    public void testCollidingSignerIdsStayLinear()
+        throws Exception
+    {
+        int k = 16000;
+        X500Name issuer = new X500Name("CN=x");
+        ASN1EncodableVector sis = new ASN1EncodableVector();
+        for (int i = 1; i <= k; i++)
+        {
+            sis.add(unverifiedSignerInfo(issuer, CMSTestUtil.collidingSerial(i)));
+        }
+        CMSSignedData parsed = new CMSSignedData(unverifiedSignedData(null, new DERSet(sis)));
+
+        long start = System.currentTimeMillis();
+        SignerInformationStore signers = parsed.getSignerInfos();
+        long elapsed = System.currentTimeMillis() - start;
+
+        assertEquals(k, signers.size());
+        assertEquals(1, signers.getSigners(new SignerId(issuer, CMSTestUtil.collidingSerial(k))).size());
+        assertEquals(0, signers.getSigners(new SignerId(issuer, BigInteger.ONE)).size());
+        assertTrue("getSignerInfos took " + elapsed + "ms", elapsed < 3000L);
     }
 
     public static Test suite() 
